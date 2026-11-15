@@ -3,8 +3,7 @@
 PRAGMA_WARNING(push, 0)
 #include <platform/elf.h>
 #if defined(DART_TARGET_OS_MACOS)
-// old dart version has no mach_o.h
-//#include <platform/mach_o.h>
+#include <platform/mach_o.h>
 #endif
 PRAGMA_WARNING(pop)
 #include <algorithm>
@@ -147,6 +146,87 @@ LibAppInfo ElfHelper::findSnapshots(const uint8_t* elf)
 	};
 }
 
+#if defined(DART_TARGET_OS_MACOS)
+// quick and dirty parsing of Mach-O (64-bit) to get the Dart AOT snapshot symbol addresses.
+// Mirrors the logic in runtime/bin/macho_loader.cc (LoadedMachODylib::ResolveSymbols) but only
+// translates each symbol's vmaddr to a file offset via the segment table instead of actually
+// mapping the image into virtual memory, since we only need to read the data, not execute it.
+static LibAppInfo findSnapshotsMachO(const uint8_t* macho)
+{
+	const auto* header = (const dart::mach_o::mach_header_64*)macho;
+
+	const uint8_t* cmd = macho + sizeof(dart::mach_o::mach_header_64);
+	const uint8_t* cmd_end = cmd + header->sizeofcmds;
+
+	struct SegRange { uint64_t vmaddr; uint64_t filesize; uint64_t fileoff; };
+	std::vector<SegRange> segments;
+	const dart::mach_o::symtab_command* symtab = nullptr;
+
+	while (cmd < cmd_end) {
+		const auto* lc = (const dart::mach_o::load_command*)cmd;
+		if (lc->cmd == dart::mach_o::LC_SEGMENT_64) {
+			const auto* seg = (const dart::mach_o::segment_command_64*)lc;
+			segments.push_back({ seg->vmaddr, seg->filesize, seg->fileoff });
+		}
+		else if (lc->cmd == dart::mach_o::LC_SYMTAB) {
+			symtab = (const dart::mach_o::symtab_command*)lc;
+		}
+		cmd += lc->cmdsize;
+	}
+
+	if (symtab == nullptr)
+		throw std::invalid_argument("Mach-O: Cannot find symbol table (LC_SYMTAB)");
+
+	auto vmaddrToPtr = [&](uint64_t vmaddr) -> const uint8_t* {
+		for (const auto& seg : segments) {
+			if (vmaddr >= seg.vmaddr && vmaddr < seg.vmaddr + seg.filesize)
+				return macho + seg.fileoff + (vmaddr - seg.vmaddr);
+		}
+		return nullptr;
+	};
+
+	const char* strtab = (const char*)(macho + symtab->stroff);
+	const auto* syms = (const dart::mach_o::nlist*)(macho + symtab->symoff);
+
+	const uint8_t* vm_snapshot_data = nullptr;
+	const uint8_t* vm_snapshot_instructions = nullptr;
+	const uint8_t* isolate_snapshot_data = nullptr;
+	const uint8_t* isolate_snapshot_instructions = nullptr;
+
+	for (uint32_t i = 0; i < symtab->nsyms; i++) {
+		const auto& sym = syms[i];
+		if (sym.n_idx == 0)
+			continue;
+		const char* name = strtab + sym.n_idx;
+		if (strcmp(name, kVmSnapshotDataAsmSymbol) == 0)
+			vm_snapshot_data = vmaddrToPtr(sym.n_value);
+		else if (strcmp(name, kVmSnapshotInstructionsAsmSymbol) == 0)
+			vm_snapshot_instructions = vmaddrToPtr(sym.n_value);
+		else if (strcmp(name, kIsolateSnapshotDataAsmSymbol) == 0)
+			isolate_snapshot_data = vmaddrToPtr(sym.n_value);
+		else if (strcmp(name, kIsolateSnapshotInstructionsAsmSymbol) == 0)
+			isolate_snapshot_instructions = vmaddrToPtr(sym.n_value);
+	}
+
+	if (vm_snapshot_data == nullptr)
+		throw std::invalid_argument("Mach-O: Cannot find Dart VM Snapshot Data");
+	if (vm_snapshot_instructions == nullptr)
+		throw std::invalid_argument("Mach-O: Cannot find Dart VM Snapshot Instructions");
+	if (isolate_snapshot_data == nullptr)
+		throw std::invalid_argument("Mach-O: Cannot find Dart Isolate Snapshot Data");
+	if (isolate_snapshot_instructions == nullptr)
+		throw std::invalid_argument("Mach-O: Cannot find Dart Isolate Snapshot Instructions");
+
+	return LibAppInfo{
+		.lib = macho,
+		.vm_snapshot_data = vm_snapshot_data,
+		.vm_snapshot_instructions = vm_snapshot_instructions,
+		.isolate_snapshot_data = isolate_snapshot_data,
+		.isolate_snapshot_instructions = isolate_snapshot_instructions,
+	};
+}
+#endif // defined(DART_TARGET_OS_MACOS)
+
 LibAppInfo ElfHelper::MapLibAppSo(const char* path)
 {
 	void* lib = load_map_file(path);
@@ -157,7 +237,7 @@ LibAppInfo ElfHelper::MapLibAppSo(const char* path)
 	// <=2.17, use EXPORT name
 	// <= v2.18,  load from sub SEGMENT_64, named "__CUSTOM" and section named "__dart_app_snap"
 	// >= 2.19, LC_NOTE command is used
-	auto header = (dart::mach_o::mach_header_64*)lib;
+	const auto* header = (const dart::mach_o::mach_header_64*)lib;
 	switch (header->magic) {
 	case dart::mach_o::MH_MAGIC:
 	case dart::mach_o::MH_CIGAM:
@@ -165,7 +245,7 @@ LibAppInfo ElfHelper::MapLibAppSo(const char* path)
 	case dart::mach_o::MH_CIGAM_64:
 		throw std::invalid_argument("Mach-O: Expected a host endian header");
 	case dart::mach_o::MH_MAGIC_64:
-		return size >= sizeof(mach_o::mach_header_64);
+		return findSnapshotsMachO(elf);
 	default:
 		throw std::invalid_argument("Mach-O: Invalid magic header");
 	}
@@ -177,9 +257,15 @@ LibAppInfo ElfHelper::MapLibAppSo(const char* path)
 	if (ident->ei_data != 1)
 		throw std::invalid_argument("ELF: Support only little endian"); // expect little-endian
 
+#if defined(TARGET_ARCH_IS_32_BIT)
+	if (ident->ei_class != ELFCLASS32) { // 1 is 32 bits, 2 is 64 bits
+		throw std::invalid_argument("ELF: Support only 32 bits");
+	}
+#else
 	if (ident->ei_class != ELFCLASS64) { // 1 is 32 bits, 2 is 64 bits
 		throw std::invalid_argument("ELF: Support only 64 bits"); // support only 64 bits
 	}
+#endif
 	// expected e_machine
 	//   3: x86, 0x28: ARM
 	//   0x3e: x86-64, 0xB7: Aarch64

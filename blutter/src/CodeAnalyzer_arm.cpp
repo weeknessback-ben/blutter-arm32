@@ -1,0 +1,629 @@
+#include "pch.h"
+#include "CodeAnalyzer.h"
+#include "DartApp.h"
+#include "VarValue.h"
+#include "DartThreadInfo.h"
+#include <source_location>
+#include <unordered_set>
+
+// 32-bit ARM (armeabi-v7a) Dart AOT code analyzer — ARM/A32 mode (fixed 4-byte,
+// kInstrSize=4, kPCReadOffset=8), NOT Thumb-2. Ported handler-group by group on top
+// of a full UnknownInstr fallback. Dart arm regs (Disassembler_arm.h): PP=R5,
+// THR=R10(sl), SP=R13, FP=R11(fp), TMP=IP/R12(ip), ARGS_DESC=R4, CODE=R6.
+
+#if defined(TARGET_ARCH_ARM)
+#ifndef NO_CODE_ANALYSIS
+
+class InsnMarker {
+public:
+	explicit InsnMarker(AsmIterator& insn) : insn(insn), mark(insn.Current()) {}
+	~InsnMarker() { if (mark) insn.SetCurrent(mark); }
+	int64_t Take() { auto res = mark->address; mark = nullptr; return res; }
+	cs_insn* Insn() { return mark; }
+private:
+	AsmIterator& insn;
+	cs_insn* mark;
+};
+
+class InsnException {
+public:
+	explicit InsnException(const char* cond, AsmIterator& insn, const std::source_location& location = std::source_location::current())
+		: cond{ cond }, insn{ insn.Current() }, location{ location } {}
+	std::string cond;
+	cs_insn* insn;
+	std::source_location location;
+};
+
+#define INSN_ASSERT(cond) \
+  do { if (!(cond)) throw InsnException(#cond, insn); } while (false)
+
+static VarValue* getPoolObject(DartApp& app, intptr_t offset, A64::Register dstReg)
+{
+	intptr_t idx = dart::ObjectPool::IndexFromOffset(offset);
+	auto& pool = app.GetObjectPool();
+	auto objType = pool.TypeAt(idx);
+	// see how the EntryType is handled from vm/object_service.cc - ObjectPool::PrintJSONImpl()
+	if (objType == dart::ObjectPool::EntryType::kTaggedObject) {
+		//val = (uintptr_t)pool.ObjectAt(idx);
+		auto ptr = pool.ObjectAt(idx);
+		// Smi is special case. Have to handle first
+		if (!ptr.IsHeapObject()) {
+			return new VarInteger(dart::RawSmiValue(dart::Smi::RawCast(ptr)), dart::kSmiCid);
+		}
+
+		if (ptr.IsRawNull())
+			return new VarNull();
+
+		auto& obj = dart::Object::Handle(ptr);
+		if (obj.IsString())
+			return new VarString(dart::String::Cast(obj).ToCString());
+
+		// use TypedData or TypedDataBase ?
+		if (obj.IsTypedData()) {
+			//dart::kTypedDataInt32ArrayCid;
+			//auto& data = dart::TypedData::Cast(obj);
+			return new VarExpression(std::format("{}", obj.ToCString()), (int32_t)obj.GetClassId());
+		}
+
+		switch (obj.GetClassId()) {
+		case dart::kSmiCid:
+			return new VarInteger(dart::Smi::Cast(obj).Value(), dart::kSmiCid);
+		case dart::kMintCid:
+			return new VarInteger(MintValue(dart::Mint::Cast(obj)), dart::kMintCid);
+		case dart::kDoubleCid:
+			return new VarDouble(dart::Double::Cast(obj).value());
+		case dart::kBoolCid:
+			return new VarBoolean(dart::Bool::Cast(obj).value());
+		case dart::kNullCid:
+			return new VarNull();
+		case dart::kCodeCid: {
+			const auto& code = dart::Code::Cast(obj);
+			auto stub = app.GetFunction(code.EntryPoint() - app.base());
+			ASSERT(stub);
+			return new VarFunctionCode(*stub);
+		}
+		case dart::kFieldCid: {
+			const auto& field = dart::Field::Cast(obj);
+			auto dartCls = app.GetClass(field.Owner().untag()->id());
+			auto dartField = dartCls->FindField(field.TargetOffset());
+			//auto dartField = app.GetStaticField(field.TargetOffset());
+			ASSERT(dartField);
+			return new VarField(*dartField);
+		}
+		case dart::kArrayCid:
+		case dart::kImmutableArrayCid:
+			return new VarArray(dart::Array::Cast(obj).ptr());
+		// should function and closure be their var types?
+		case dart::kFunctionCid:
+		case dart::kClosureCid:
+		case dart::kConstMapCid:
+			// TODO: map
+		case dart::kConstSetCid:
+			// TODO: set
+			return new VarExpression(std::format("{}", obj.ToCString()), (int32_t)obj.GetClassId());
+#ifdef HAS_RECORD_TYPE
+		case dart::kRecordCid: {
+			// temporary expression for Record object (need full object for analysis)
+			//const auto& rec = dart::Record::Cast(obj);
+			return new VarExpression(std::format("{}", obj.ToCString()), (int32_t)obj.GetClassId());
+		}
+#endif
+		case dart::kTypeParametersCid:
+			throw std::runtime_error("Type parameter in Object Pool");
+		case dart::kTypeCid:
+			return new VarType(*app.TypeDb()->FindOrAdd(dart::Type::Cast(obj).ptr()));
+#ifdef HAS_RECORD_TYPE
+		case dart::kRecordTypeCid:
+			return new VarRecordType(*app.TypeDb()->FindOrAdd(dart::RecordType::Cast(obj).ptr()));
+#endif
+		case dart::kTypeParameterCid:
+			return new VarTypeParameter(*app.TypeDb()->FindOrAdd(dart::TypeParameter::Cast(obj).ptr()));
+		case dart::kFunctionTypeCid:
+			return new VarFunctionType(*app.TypeDb()->FindOrAdd(dart::FunctionType::Cast(obj).ptr()));
+		case dart::kTypeArgumentsCid: {
+			return new VarTypeArgument(*app.TypeDb()->FindOrAdd(dart::TypeArguments::Cast(obj).ptr()));
+		}
+		case dart::kSentinelCid:
+			return new VarSentinel();
+		case dart::kUnlinkedCallCid: {
+			// ARM32: pool entries are kWordSize=4 apart (arm64 uses +8). The UnlinkedCall's
+			// target code address is in the next pool entry.
+			intptr_t idx = dart::ObjectPool::IndexFromOffset(offset + 4);
+			ASSERT(pool.TypeAt(idx) == dart::ObjectPool::EntryType::kImmediate);
+			auto imm = pool.RawValueAt(idx);
+			auto dartFn = app.GetFunction(imm - app.base());
+			if (dartFn == nullptr)
+				return new VarExpression(std::format("UnlinkedCall({:#x})", (uint64_t)(imm - app.base())), (int32_t)dart::kUnlinkedCallCid);
+			return new VarUnlinkedCall(*dartFn->AsStub());
+		}
+		case dart::kSubtypeTestCacheCid:
+			return new VarSubtypeTestCache();
+		case dart::kInt32x4Cid:
+		case dart::kFloat32x4Cid:
+		case dart::kFloat64x2Cid:
+			return new VarExpression(std::format("{}", obj.ToCString()), (int32_t)obj.GetClassId()); 
+		case dart::kLibraryPrefixCid:
+			// TODO: handle LibraryPrefix object
+		case dart::kInstanceCid:
+			return new VarInstance(app.GetClass(dart::kInstanceCid));
+		}
+
+		if (obj.IsInstance()) {
+			auto dartCls = app.GetClass(obj.GetClassId());
+			if (dartCls->Id() < dart::kNumPredefinedCids) {
+				std::cerr << std::format("Unhandle predefined class {} ({})\n", dartCls->Name(), dartCls->Id());
+			}
+			return new VarInstance(dartCls);
+		}
+
+		throw std::runtime_error("unhandle object class in getPoolObject");
+		//auto txt = std::format("XXX: {}", obj.ToCString());
+		//return new VarExpression(txt);
+	}
+	else if (objType == dart::ObjectPool::EntryType::kImmediate) {
+		auto imm = pool.RawValueAt(idx);
+		if (dstReg.IsDecimal())
+			return new VarDouble(*((double*)&imm), VarType::NativeDouble);
+		return new VarInteger(imm, VarValue::NativeInt);
+	}
+	else if (objType == dart::ObjectPool::EntryType::kNativeFunction) {
+		//val = pool.RawValueAt(idx);
+		throw std::runtime_error("getting native function pool object from Dart code");
+	}
+	else {
+		throw std::runtime_error(std::format("unknown pool object type: {}", (int)objType).c_str());
+	}
+}
+
+
+
+class FunctionAnalyzer {
+public:
+	FunctionAnalyzer(AnalyzedFnData* fnInfo, DartFunction* dartFn, AsmInstructions& asm_insns, DartApp& app)
+		: fnInfo{ fnInfo }, dartFn{ dartFn }, asm_insns{ asm_insns }, app{ app } {}
+
+	void asm2il();
+	void printInsnException(InsnException& e);
+
+	void setAsmTextDataPool(uint64_t addr, uint64_t offset) {
+		auto& t = fnInfo->asmTexts.AtAddr(addr); t.dataType = AsmText::PoolOffset; t.poolOffset = offset;
+	}
+	void setAsmTextDataBoolean(uint64_t addr, bool b) {
+		auto& t = fnInfo->asmTexts.AtAddr(addr); t.dataType = AsmText::Boolean; t.boolVal = b;
+	}
+	void setAsmTextDataCall(uint64_t addr, uint64_t callAddress) {
+		auto& t = fnInfo->asmTexts.AtAddr(addr); t.dataType = AsmText::Call; t.callAddress = callAddress;
+	}
+
+	std::unique_ptr<EnterFrameInstr> processEnterFrameInstr(AsmIterator& insn);
+	std::unique_ptr<LeaveFrameInstr> processLeaveFrameInstr(AsmIterator& insn);
+	std::unique_ptr<AllocateStackInstr> processAllocateStackInstr(AsmIterator& insn);
+	std::unique_ptr<CheckStackOverflowInstr> processCheckStackOverflowInstr(AsmIterator& insn);
+	std::unique_ptr<ReturnInstr> processReturnInstr(AsmIterator& insn);
+	std::unique_ptr<CallInstr> processCallInstr(AsmIterator& insn);
+
+	struct ObjectPoolInstr {
+		A64::Register dstReg;
+		VarItem item{};
+		bool isWrite{ false };
+		bool IsSet() const { return dstReg.IsSet(); }
+	};
+	ObjectPoolInstr getObjectPoolInstruction(AsmIterator& insn);
+	std::unique_ptr<ILInstr> processObjectPoolInstr(AsmIterator& insn);
+	std::unique_ptr<LoadValueInstr> processLoadValueNoObjectPoolInstr(AsmIterator& insn);
+	std::unique_ptr<MoveRegInstr> processMoveRegInstr(AsmIterator& insn);
+	std::unique_ptr<LoadClassIdInstr> processLoadClassIdInstr(AsmIterator& insn);
+	std::unique_ptr<ILInstr> processLoadStore(AsmIterator& insn);
+	std::unique_ptr<GdtCallInstr> processGdtCallInstr(AsmIterator& insn);
+
+	// helper: capstone arm_reg operand -> A64::Register (R0..R15 numbering)
+	static A64::Register ToA64Reg(int cs_reg) { return A64::Register{ ToDartReg((arm_reg)cs_reg) }; }
+
+private:
+	AnalyzedFnData* fnInfo;
+	DartFunction* dartFn;
+	AsmInstructions& asm_insns;
+	DartApp& app;
+};
+
+void FunctionAnalyzer::printInsnException(InsnException& e)
+{
+	std::cerr << "Analyzing error at " << std::hex << (e.insn ? e.insn->address : 0) << std::dec
+		<< " (" << e.location.file_name() << ":" << e.location.line() << "): " << e.cond << "\n";
+}
+
+// EnterFrame: push {fp, lr} ; add fp, sp, #0   (or mov fp, sp)
+std::unique_ptr<EnterFrameInstr> FunctionAnalyzer::processEnterFrameInstr(AsmIterator& insn)
+{
+	if (insn.id() != ARM_INS_PUSH || insn.op_count() < 2)
+		return nullptr;
+	bool hasFp = false, hasLr = false;
+	for (int i = 0; i < insn.op_count(); i++) {
+		const auto r = (arm_reg)insn.ops(i).reg;
+		if (r == CSREG_DART_FP) hasFp = true;
+		else if (r == ARM_REG_LR) hasLr = true;
+	}
+	if (!hasFp || !hasLr)
+		return nullptr;
+
+	InsnMarker marker(insn);
+	const auto ins0_addr = insn.address();
+	++insn;
+	const bool addForm = insn.id() == ARM_INS_ADD && insn.ops(0).reg == CSREG_DART_FP &&
+		insn.ops(1).reg == CSREG_DART_SP && insn.ops(2).type == ARM_OP_IMM && insn.ops(2).imm == 0;
+	const bool movForm = insn.id() == ARM_INS_MOV && insn.ops(0).reg == CSREG_DART_FP &&
+		insn.ops(1).reg == CSREG_DART_SP;
+	if (!addForm && !movForm)
+		return nullptr;
+	++insn;
+	marker.Take();
+	fnInfo->useFramePointer = true;
+	return std::make_unique<EnterFrameInstr>(insn.Wrap(ins0_addr));
+}
+
+// LeaveFrame: sub sp, fp, #0  (or mov sp, fp). The fp restore + return is the
+// following `pop {fp, pc}`, handled by processReturnInstr.
+std::unique_ptr<LeaveFrameInstr> FunctionAnalyzer::processLeaveFrameInstr(AsmIterator& insn)
+{
+	const bool subForm = insn.id() == ARM_INS_SUB && insn.ops(0).reg == CSREG_DART_SP &&
+		insn.ops(1).reg == CSREG_DART_FP && insn.ops(2).type == ARM_OP_IMM && insn.ops(2).imm == 0;
+	const bool movForm = insn.id() == ARM_INS_MOV && insn.ops(0).reg == CSREG_DART_SP &&
+		insn.ops(1).reg == CSREG_DART_FP;
+	if (!subForm && !movForm)
+		return nullptr;
+	const auto ins0_addr = insn.address();
+	++insn;
+	return std::make_unique<LeaveFrameInstr>(insn.Wrap(ins0_addr));
+}
+
+// AllocateStack: sub sp, sp, #imm
+std::unique_ptr<AllocateStackInstr> FunctionAnalyzer::processAllocateStackInstr(AsmIterator& insn)
+{
+	if (insn.id() == ARM_INS_SUB && insn.ops(0).reg == CSREG_DART_SP &&
+		insn.ops(1).reg == CSREG_DART_SP && insn.ops(2).type == ARM_OP_IMM) {
+		const auto stackSize = (uint32_t)insn.ops(2).imm;
+		fnInfo->stackSize = stackSize;
+		const auto ins0_addr = insn.address();
+		++insn;
+		return std::make_unique<AllocateStackInstr>(insn.Wrap(ins0_addr), stackSize);
+	}
+	return nullptr;
+}
+
+// CheckStackOverflow: ldr ip, [THR, #stack_limit] ; cmp sp, ip ; b{l}{ls|hi} #stub
+std::unique_ptr<CheckStackOverflowInstr> FunctionAnalyzer::processCheckStackOverflowInstr(AsmIterator& insn)
+{
+	if (insn.id() != ARM_INS_LDR || insn.op_count() < 2 || insn.ops(1).type != ARM_OP_MEM ||
+		(arm_reg)insn.ops(1).mem.base != CSREG_DART_THR || insn.ops(1).mem.disp != AOT_Thread_stack_limit_offset)
+		return nullptr;
+	if ((arm_reg)insn.ops(0).reg != CSREG_DART_TMP)
+		return nullptr;
+
+	InsnMarker marker(insn);
+	const auto ins0_addr = insn.address();
+	++insn;
+	if (!(insn.id() == ARM_INS_CMP && insn.ops(0).reg == CSREG_DART_SP && (arm_reg)insn.ops(1).reg == CSREG_DART_TMP))
+		return nullptr;
+	++insn;
+	if (!((insn.id() == ARM_INS_B || insn.id() == ARM_INS_BL) && insn.ops(0).type == ARM_OP_IMM))
+		return nullptr;
+	uint64_t target = (uint64_t)insn.ops(0).imm;
+	const auto cc = insn.cc();
+	++insn;
+	if (cc == ARM_CC_HI && (insn.id() == ARM_INS_B || insn.id() == ARM_INS_BL) && insn.ops(0).type == ARM_OP_IMM) {
+		target = (uint64_t)insn.ops(0).imm;
+		++insn;
+	}
+	marker.Take();
+	if (fnInfo->firstCheckStackOverflowAddr == 0)
+		fnInfo->firstCheckStackOverflowAddr = ins0_addr;
+	return std::make_unique<CheckStackOverflowInstr>(insn.Wrap(ins0_addr), target);
+}
+
+// Return: pop {..., pc}  (also restores fp)  OR  bx lr
+std::unique_ptr<ReturnInstr> FunctionAnalyzer::processReturnInstr(AsmIterator& insn)
+{
+	if (insn.id() == ARM_INS_POP) {
+		bool hasPc = false;
+		for (int i = 0; i < insn.op_count(); i++)
+			if ((arm_reg)insn.ops(i).reg == ARM_REG_PC) hasPc = true;
+		if (!hasPc)
+			return nullptr;
+		const auto ins0_addr = insn.address();
+		++insn;
+		return std::make_unique<ReturnInstr>(insn.Wrap(ins0_addr));
+	}
+	if (insn.id() == ARM_INS_BX && (arm_reg)insn.ops(0).reg == ARM_REG_LR) {
+		const auto ins0_addr = insn.address();
+		++insn;
+		return std::make_unique<ReturnInstr>(insn.Wrap(ins0_addr));
+	}
+	return nullptr;
+}
+
+// Call: unconditional bl #target. Also a tail `b #target` to outside the function.
+std::unique_ptr<CallInstr> FunctionAnalyzer::processCallInstr(AsmIterator& insn)
+{
+	if (insn.id() == ARM_INS_BL && insn.cc() == ARM_CC_AL && insn.ops(0).type == ARM_OP_IMM) {
+		const auto target = (uint64_t)insn.ops(0).imm;
+		const auto ins0_addr = insn.address();
+		setAsmTextDataCall(ins0_addr, target);
+		++insn;
+		return std::make_unique<CallInstr>(insn.Wrap(ins0_addr), app.GetFunction(target), target);
+	}
+	if (insn.id() == ARM_INS_B && insn.cc() == ARM_CC_AL && insn.ops(0).type == ARM_OP_IMM) {
+		const auto target = (uint64_t)insn.ops(0).imm;
+		if (target < dartFn->Address() || target >= dartFn->AddressEnd()) {
+			const auto ins0_addr = insn.address();
+			setAsmTextDataCall(ins0_addr, target);
+			++insn;
+			return std::make_unique<CallInstr>(insn.Wrap(ins0_addr), app.GetFunction(target), target);
+		}
+	}
+	return nullptr;
+}
+
+// Object pool access (A32):
+//   small: ldr/str rN, [PP, #off]
+//   large: add rX, PP, #hi ; ldr/str rN, [rX, #lo]
+FunctionAnalyzer::ObjectPoolInstr FunctionAnalyzer::getObjectPoolInstruction(AsmIterator& insn)
+{
+	int64_t offset = 0;
+	bool isWrite = false;
+	A64::Register dstReg;
+	InsnMarker marker(insn);
+
+	if (insn.id() == ARM_INS_LDR || insn.id() == ARM_INS_STR) {
+		if (insn.op_count() >= 2 && insn.ops(1).type == ARM_OP_MEM &&
+			(arm_reg)insn.ops(1).mem.base == CSREG_DART_PP && insn.ops(1).mem.index == ARM_REG_INVALID) {
+			offset = insn.ops(1).mem.disp;
+			dstReg = ToA64Reg(insn.ops(0).reg);
+			isWrite = (insn.id() == ARM_INS_STR);
+			++insn;
+		}
+	}
+	else if (insn.id() == ARM_INS_ADD) {
+		if ((arm_reg)insn.ops(1).reg == CSREG_DART_PP && insn.ops(2).type == ARM_OP_IMM) {
+			const auto base = insn.ops(2).imm;
+			const auto offset_reg = insn.ops(0).reg;
+			++insn;
+			if ((insn.id() == ARM_INS_LDR || insn.id() == ARM_INS_STR) && insn.op_count() >= 2 &&
+				insn.ops(1).type == ARM_OP_MEM && insn.ops(1).mem.base == offset_reg &&
+				insn.ops(1).mem.index == ARM_REG_INVALID) {
+				offset = base + insn.ops(1).mem.disp;
+				dstReg = ToA64Reg(insn.ops(0).reg);
+				isWrite = (insn.id() == ARM_INS_STR);
+				++insn;
+			}
+		}
+	}
+
+	if (!dstReg.IsSet())
+		return ObjectPoolInstr{};
+
+	setAsmTextDataPool(marker.Take(), offset);
+	auto val = getPoolObject(app, offset, dstReg);
+	return ObjectPoolInstr{ dstReg, VarItem{ VarStorage::NewPool((int)offset), val }, isWrite };
+}
+
+std::unique_ptr<ILInstr> FunctionAnalyzer::processObjectPoolInstr(AsmIterator& insn)
+{
+	const auto ins0_addr = insn.address();
+	auto objPoolInstr = getObjectPoolInstruction(insn);
+	if (objPoolInstr.IsSet()) {
+		if (objPoolInstr.isWrite)
+			return std::make_unique<StoreObjectPoolInstr>(insn.Wrap(ins0_addr), objPoolInstr.dstReg, objPoolInstr.item.storage.offset);
+		return std::make_unique<LoadValueInstr>(insn.Wrap(ins0_addr), objPoolInstr.dstReg, std::move(objPoolInstr.item));
+	}
+	return nullptr;
+}
+
+// Immediate load: movw rN,#lo (+ movt rN,#hi) ; or mov rN,#imm ; or mvn rN,#imm
+std::unique_ptr<LoadValueInstr> FunctionAnalyzer::processLoadValueNoObjectPoolInstr(AsmIterator& insn)
+{
+	const auto ins0_addr = insn.address();
+	int64_t imm = 0;
+	A64::Register dstReg;
+	if (insn.IsMovz()) {
+		imm = insn.ops(1).imm;
+		const auto tmpReg = insn.ops(0).reg;
+		++insn;
+		if (insn.id() == ARM_INS_MOVT && (arm_reg)insn.ops(0).reg == (arm_reg)tmpReg && insn.ops(1).type == ARM_OP_IMM) {
+			imm |= (int64_t)insn.ops(1).imm << 16;
+			++insn;
+		}
+		dstReg = ToA64Reg(tmpReg);
+	}
+	else if (insn.id() == ARM_INS_MVN && insn.ops(1).type == ARM_OP_IMM) {
+		imm = ~(int64_t)insn.ops(1).imm;
+		dstReg = ToA64Reg(insn.ops(0).reg);
+		++insn;
+	}
+	if (dstReg.IsSet()) {
+		auto item = VarItem{ VarStorage::Immediate, new VarInteger{imm, VarValue::NativeInt} };
+		return std::make_unique<LoadValueInstr>(insn.Wrap(ins0_addr), dstReg, std::move(item));
+	}
+	return nullptr;
+}
+
+// Register move: mov rD, rS
+std::unique_ptr<MoveRegInstr> FunctionAnalyzer::processMoveRegInstr(AsmIterator& insn)
+{
+	if (insn.id() == ARM_INS_MOV && insn.op_count() == 2 && insn.ops(1).type == ARM_OP_REG) {
+		const auto ins0_addr = insn.address();
+		const A64::Register dstReg = ToA64Reg(insn.ops(0).reg);
+		const A64::Register srcReg = ToA64Reg(insn.ops(1).reg);
+		++insn;
+		return std::make_unique<MoveRegInstr>(insn.Wrap(ins0_addr), dstReg, srcReg);
+	}
+	return nullptr;
+}
+
+// LoadClassId: ldr cid, [obj, #-1] (load tags) ; ubfx cid, cid, #12, #20
+std::unique_ptr<LoadClassIdInstr> FunctionAnalyzer::processLoadClassIdInstr(AsmIterator& insn)
+{
+	if (insn.id() != ARM_INS_LDR || insn.op_count() < 2 || insn.ops(1).type != ARM_OP_MEM ||
+		insn.ops(1).mem.disp != -1 || insn.ops(1).mem.index != ARM_REG_INVALID)
+		return nullptr;
+	const auto objReg = ToA64Reg(insn.ops(1).mem.base);
+	const auto cidReg = insn.ops(0).reg;
+	InsnMarker marker(insn);
+	const auto ins0 = insn.address();
+	++insn;
+	if (insn.id() == ARM_INS_UBFX && (arm_reg)insn.ops(0).reg == (arm_reg)cidReg &&
+		(arm_reg)insn.ops(1).reg == (arm_reg)cidReg && insn.ops(2).imm == kUntaggedObjectClassIdTagPos &&
+		insn.ops(3).imm == dart::UntaggedObject::kClassIdTagSize) {
+		++insn;
+		marker.Take();
+		return std::make_unique<LoadClassIdInstr>(insn.Wrap(ins0), objReg, ToA64Reg(cidReg));
+	}
+	return nullptr;
+}
+
+// Simplified object field load/store: ldr/str rVal, [rObj, #off] (off>0, rObj a general reg).
+// Array-with-write-barrier / typed-data / register-indexed cases fall back to raw disassembly.
+std::unique_ptr<ILInstr> FunctionAnalyzer::processLoadStore(AsmIterator& insn)
+{
+	int isLoad = -1;
+	switch (insn.id()) {
+	case ARM_INS_LDR: case ARM_INS_LDRB: case ARM_INS_LDRSB: case ARM_INS_LDRH: case ARM_INS_LDRSH: isLoad = 1; break;
+	case ARM_INS_STR: case ARM_INS_STRB: case ARM_INS_STRH: isLoad = 0; break;
+	default: return nullptr;
+	}
+	if (insn.writeback() || insn.op_count() < 2 || insn.ops(1).type != ARM_OP_MEM)
+		return nullptr;
+	const auto base = (arm_reg)insn.ops(1).mem.base;
+	const auto off = insn.ops(1).mem.disp;
+	if (base == CSREG_DART_FP || base == CSREG_DART_SP || base == CSREG_DART_PP || base == CSREG_DART_THR)
+		return nullptr;
+	if (off <= 0 || insn.ops(1).mem.index != ARM_REG_INVALID)
+		return nullptr;
+	const auto valReg = ToA64Reg(insn.ops(0).reg);
+	const auto objReg = ToA64Reg(base);
+	const auto ins0 = insn.address();
+	++insn;
+	if (isLoad)
+		return std::make_unique<LoadFieldInstr>(insn.Wrap(ins0), valReg, objReg, (uint32_t)off);
+	return std::make_unique<StoreFieldInstr>(insn.Wrap(ins0), valReg, objReg, (uint32_t)off);
+}
+
+// GDT (global dispatch table) call:
+//   [sub/add lr, cidReg, #off]  ; ldr lr, [DISPATCH_TABLE(r7), idxReg, lsl #2]  ; blx lr
+std::unique_ptr<GdtCallInstr> FunctionAnalyzer::processGdtCallInstr(AsmIterator& insn)
+{
+	InsnMarker marker(insn);
+	const auto start_addr = insn.address();
+	int64_t offset = 0;
+	if ((insn.id() == ARM_INS_SUB || insn.id() == ARM_INS_ADD) && (arm_reg)insn.ops(0).reg == CSREG_DART_LR &&
+		insn.op_count() >= 3 && insn.ops(2).type == ARM_OP_IMM) {
+		offset = insn.ops(2).imm;
+		if (insn.id() == ARM_INS_SUB) offset = -offset;
+		++insn;
+	}
+	if (!(insn.id() == ARM_INS_LDR && (arm_reg)insn.ops(0).reg == CSREG_DART_LR && insn.op_count() >= 2 &&
+		insn.ops(1).type == ARM_OP_MEM && (arm_reg)insn.ops(1).mem.base == CSREG_DART_DISPATCH_TABLE &&
+		insn.ops(1).mem.index != ARM_REG_INVALID))
+		return nullptr;
+	++insn;
+	if (!(insn.id() == ARM_INS_BLX && (arm_reg)insn.ops(0).reg == CSREG_DART_LR))
+		return nullptr;
+	++insn;
+	marker.Take();
+	return std::make_unique<GdtCallInstr>(insn.Wrap(start_addr), offset);
+}
+
+typedef std::unique_ptr<ILInstr>(FunctionAnalyzer::* AsmMatcherFn)(AsmIterator& insn);
+static const AsmMatcherFn matcherFns[] = {
+	(AsmMatcherFn)&FunctionAnalyzer::processEnterFrameInstr,
+	(AsmMatcherFn)&FunctionAnalyzer::processLeaveFrameInstr,
+	(AsmMatcherFn)&FunctionAnalyzer::processAllocateStackInstr,
+	(AsmMatcherFn)&FunctionAnalyzer::processCheckStackOverflowInstr,
+	(AsmMatcherFn)&FunctionAnalyzer::processGdtCallInstr,
+	(AsmMatcherFn)&FunctionAnalyzer::processObjectPoolInstr,
+	(AsmMatcherFn)&FunctionAnalyzer::processLoadClassIdInstr,
+	(AsmMatcherFn)&FunctionAnalyzer::processLoadStore,
+	(AsmMatcherFn)&FunctionAnalyzer::processCallInstr,
+	(AsmMatcherFn)&FunctionAnalyzer::processLoadValueNoObjectPoolInstr,
+	(AsmMatcherFn)&FunctionAnalyzer::processMoveRegInstr,
+	(AsmMatcherFn)&FunctionAnalyzer::processReturnInstr,
+};
+
+void FunctionAnalyzer::asm2il()
+{
+	AsmIterator insn(asm_insns.FirstPtr(), asm_insns.LastPtr());
+
+	do {
+		bool ok = false;
+		try {
+			for (auto matcher : matcherFns) {
+				auto il = std::invoke(matcher, this, insn);
+				if (il) {
+					fnInfo->AddIL(std::move(il));
+					ok = true;
+					break;
+				}
+			}
+		}
+		catch (InsnException& e) {
+			printInsnException(e);
+		}
+
+		if (!ok) {
+			auto ins = insn.Current();
+			fnInfo->AddIL(std::make_unique<UnknownInstr>(ins, fnInfo->asmTexts.AtAddr(ins->address)));
+			++insn;
+		}
+	} while (!insn.IsEnd());
+}
+
+void CodeAnalyzer::asm2il(DartFunction* dartFn, AsmInstructions& asm_insns)
+{
+	FunctionAnalyzer analyzer{ dartFn->GetAnalyzedData(), dartFn, asm_insns, app };
+	analyzer.asm2il();
+}
+
+AsmTexts CodeAnalyzer::convertAsm(AsmInstructions& asm_insns)
+{
+	std::vector<AsmText> asm_texts(asm_insns.Count());
+	uint64_t first_stack_limit_addr = 0;
+	int max_param_stack_offset = 0;
+
+	for (size_t i = 0; i < asm_insns.Count(); i++) {
+		auto insn = asm_insns.Ptr(i);
+		auto& text_asm = asm_texts.at(i);
+
+		text_asm.addr = insn->address;
+		text_asm.dataType = AsmText::None;
+
+		memset(text_asm.text, ' ', 16);
+		const size_t mlen = strlen(insn->mnemonic);
+		memcpy(text_asm.text, insn->mnemonic, mlen < 15 ? mlen : 15);
+		char* ptr = text_asm.text + 16;
+		const size_t avail = sizeof(text_asm.text) - 16 - 1;
+		size_t n = strlen(insn->op_str);
+		if (n > avail) n = avail;
+		memcpy(ptr, insn->op_str, n);
+		ptr[n] = '\0';
+
+		const auto& arm = insn->detail->arm;
+		for (int j = 0; j < arm.op_count; j++) {
+			const auto& op = arm.operands[j];
+			if (op.type != ARM_OP_MEM)
+				continue;
+			if ((arm_reg)op.mem.base == CSREG_DART_THR) {
+				text_asm.threadOffset = op.mem.disp;
+				text_asm.dataType = AsmText::ThreadOffset;
+				if (first_stack_limit_addr == 0 && op.mem.disp == AOT_Thread_stack_limit_offset)
+					first_stack_limit_addr = insn->address;
+			}
+			else if ((arm_reg)op.mem.base == CSREG_DART_FP && op.mem.disp > max_param_stack_offset) {
+				max_param_stack_offset = op.mem.disp;
+			}
+		}
+	}
+
+	return AsmTexts{ asm_texts, first_stack_limit_addr, max_param_stack_offset };
+}
+
+#endif // NO_CODE_ANALYSIS
+#endif // TARGET_ARCH_ARM

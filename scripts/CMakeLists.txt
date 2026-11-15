@@ -7,7 +7,10 @@ if (${PROJECT_NAME} MATCHES "_PLACE_HOLDER")
 	message(FATAL_ERROR "Do NOT use this file directly")
 endif()
 if(${CMAKE_SIZEOF_VOID_P} STREQUAL 4)
-	message(FATAL_ERROR "Only 64-bit compiler here")
+	# blutter 32-bit port: loading a 32-bit (armeabi-v7a) Dart snapshot REQUIRES a
+	# 32-bit host so kWordSize(host)==kWordSize(target)==4 (RO-image objects are read
+	# in place). A 64-bit host misreads them. Allow the 32-bit build here.
+	message(STATUS "32-bit host build (void*=4): required for 32-bit snapshot loading")
 endif()
 
 set(CMAKE_INSTALL_PREFIX "${PROJECT_SOURCE_DIR}/../../packages" CACHE PATH "" FORCE)
@@ -33,8 +36,8 @@ endif()
 if (NOT DEFINED TARGET_ARCH)
 	set(TARGET_ARCH "arm64")
 endif()
-if (NOT "${TARGET_ARCH}" MATCHES "^(arm64|x64)$")
-	message(FATAL_ERROR "Only arm64 or x64 architecture")
+if (NOT "${TARGET_ARCH}" MATCHES "^(arm64|x64|arm)$")
+	message(FATAL_ERROR "Only arm64, arm or x64 architecture")
 endif()
 
 set(SRCDIR "runtime")
@@ -60,11 +63,13 @@ if (${TARGET_OS} STREQUAL "android")
 	# Note: DART_COMPRESSED_POINTERS should be from the binary
 	#set(dart_pointers "DART_COMPRESSED_POINTERS")
 else()
-	set(target_os "DART_TARGET_OS_MACOS_IOS")
+	set(target_os "DART_TARGET_OS_MACOS" "DART_TARGET_OS_MACOS_IOS")
 endif()
-# TARGET_ARCH_ARM64 or TARGET_ARCH_X64
+# TARGET_ARCH_ARM64, TARGET_ARCH_ARM or TARGET_ARCH_X64
 if (${TARGET_ARCH} STREQUAL "arm64")
 	set(target_arch "TARGET_ARCH_ARM64")
+elseif (${TARGET_ARCH} STREQUAL "arm")
+	set(target_arch "TARGET_ARCH_ARM")
 else()
 	set(target_arch "TARGET_ARCH_X64")
 endif()
@@ -76,9 +81,14 @@ endif()
 #   we never this it because we just want to load snapshot
 # DART_SHARED_LIB U_ENABLE_DYLOAD=0 U_STATIC_IMPLEMENTATION -DFORCE_INCLUDE_DISASSEMBLER
 set(defines ${target_arch} ${target_os}
+# ponytail: snapshot app = mode "product" (Dart::FeaturesString di vm/dart.cc);
+# tanpa ini VM menolak snapshot: "requires 'product' but the VM has 'release'".
+# PRODUCT + DART_PRECOMPILED_RUNTIME aman: blok IL-printer di platform/globals.h
+# terlewat (outer-if false) -> tak kena #error; blutter pakai disassemblernya sendiri.
+	PRODUCT
 	NDEBUG DART_PRECOMPILED_RUNTIME
 	${dart_pointers} EXCLUDE_CFE_AND_KERNEL_PLATFORM
-	PRODUCT U_USING_ICU_NAMESPACE=0
+	U_USING_ICU_NAMESPACE=0
 	_HAS_EXCEPTIONS=0 DART_TARGET_OS_WINDOWS_UWP
 )
 # Dart header can detect DART_HOST_OS_xxx value

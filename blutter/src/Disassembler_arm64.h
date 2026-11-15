@@ -81,9 +81,10 @@ constexpr arm64_reg CSREG_DART_WB_VALUE = ToCapstoneReg(dart::kWriteBarrierValue
 constexpr arm64_reg CSREG_DART_WB_SLOT = ToCapstoneReg(dart::kWriteBarrierSlotReg);
 constexpr arm64_reg CSREG_DART_THR = ToCapstoneReg(dart::THR);
 constexpr arm64_reg CSREG_DART_PP = ToCapstoneReg(dart::PP);
-#if defined(DART_COMPRESSED_POINTERS)
+// Note: HEAP_BITS (R28) is used unconditionally on arm64 for the GC write-barrier mask check
+// (write_barrier_mask << 32 | heap_base >> 32, see Assembler::StoreBarrier), not only when
+// DART_COMPRESSED_POINTERS is set (the heap_base half is only meaningful for decompression).
 constexpr arm64_reg CSREG_DART_HEAP = ToCapstoneReg(dart::HEAP_BITS);
-#endif
 constexpr arm64_reg CSREG_DART_TMP = ToCapstoneReg(dart::TMP);
 constexpr arm64_reg CSREG_DART_TMP2 = ToCapstoneReg(dart::TMP2);
 // Note: kTagReg is normally in wrapper function. can ignore it.

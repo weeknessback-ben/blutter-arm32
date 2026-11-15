@@ -2,6 +2,7 @@ set(SRCS
     CodeAnalyzer.cpp
     CodeAnalyzer.h
     CodeAnalyzer_arm64.cpp
+    CodeAnalyzer_arm.cpp
     DartApp.cpp
     DartApp.h
     DartClass.cpp
@@ -27,6 +28,8 @@ set(SRCS
     Disassembler.h
     Disassembler_arm64.cpp
     Disassembler_arm64.h
+    Disassembler_arm.cpp
+    Disassembler_arm.h
     ElfHelper.cpp
     ElfHelper.h
     FridaWriter.cpp

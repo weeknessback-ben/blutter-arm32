@@ -169,5 +169,7 @@ if __name__ == "__main__":
     os_name = 'android' if len(sys.argv) < 3 else sys.argv[2]
     arch = 'arm64' if len(sys.argv) < 4 else sys.argv[3]
     snapshot_hash = None if len(sys.argv) < 5 else sys.argv[4]
-    info = DartLibInfo(ver, os_name, arch, snapshot_hash=snapshot_hash)
+    # 32-bit ARM snapshots use uncompressed pointers (no DART_COMPRESSED_POINTERS).
+    has_compressed_ptrs = False if arch == 'arm' else None
+    info = DartLibInfo(ver, os_name, arch, has_compressed_ptrs=has_compressed_ptrs, snapshot_hash=snapshot_hash)
     fetch_and_build(info)

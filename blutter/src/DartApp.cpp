@@ -238,8 +238,12 @@ void DartApp::loadFromClassTable(dart::IsolateGroup* ig)
 		if (dartCls == NULL)
 			continue;
 
-		if (dartCls->superCls)
-			dartCls->superCls = classes[(intptr_t)dartCls->superCls];
+		if (dartCls->superCls) {
+			// superCls temporarily holds the super class-id (as a pointer). Bound-check before
+			// indexing: a bad/garbage cid must not cause an out-of-bounds vector access.
+			const auto scid = (intptr_t)dartCls->superCls;
+			dartCls->superCls = (scid >= 0 && (size_t)scid < classes.size()) ? classes[scid] : nullptr;
+		}
 
 		// Dart create a new class for int, double, ... (do not know why built-in is not used)
 		if (dartCls->name == "int") dartIntCid = dartCls->id;
@@ -582,7 +586,10 @@ void DartApp::finalizeFunctionsInfo()
 	for (auto& [_, dartFn] : functions) {
 		func = dartFn->ptr;
 		const auto sigPtr = func.signature();
-		if (!sigPtr.IsHeapObject())
+		// On a 32-bit host a dropped/absent signature can read as 0x1 (heap-tag bit set but
+		// null payload): it passes IsHeapObject() yet untags to nullptr (on arm64 a null
+		// compressed pointer reads as 0 and is skipped). Guard against the null payload.
+		if (!sigPtr.IsHeapObject() || sigPtr.untag() == nullptr)
 			continue;
 		const auto& sig = dart::FunctionType::Handle(sigPtr);
 		if (!sig.IsNull()) {

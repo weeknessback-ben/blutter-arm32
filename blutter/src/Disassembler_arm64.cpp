@@ -1,6 +1,8 @@
 #include "pch.h"
 #include "Disassembler.h"
 
+#if defined(TARGET_ARCH_ARM64)
+
 namespace A64 {
 const char* Register::RegisterNames[] = {
 	"r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8", "r9",
@@ -31,3 +33,5 @@ Disassembler::Disassembler(bool hasDetail)
 	if (hasDetail)
 		cs_option(cshandle, CS_OPT_DETAIL, CS_OPT_ON);
 }
+
+#endif // TARGET_ARCH_ARM64

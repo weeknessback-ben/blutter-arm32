@@ -265,11 +265,19 @@ void DartDumper::applyStruct4Ida(std::ostream& of)
 					const auto op_count = insn.op_count();
 
 					for (uint8_t j = 0; j < op_count; j++) {
+#if defined(TARGET_ARCH_ARM64)
 						auto reg = ARM64_REG_INVALID;
 						if (insn.ops[j].type == ARM64_OP_REG)
 							reg = insn.ops[j].reg;
 						else if (insn.ops[j].type == ARM64_OP_MEM)
 							reg = insn.ops[j].mem.base;
+#elif defined(TARGET_ARCH_ARM)
+						auto reg = ARM_REG_INVALID;
+						if (insn.ops[j].type == ARM_OP_REG)
+							reg = (arm_reg)insn.ops[j].reg;
+						else if (insn.ops[j].type == ARM_OP_MEM)
+							reg = (arm_reg)insn.ops[j].mem.base;
+#endif
 						if (reg == CSREG_DART_THR) {
 							of << "ida_ua.decode_insn(insn, " << insn.address() << ")\n";
 							of << "idc.op_stroff(insn, " << (int)j << ", thrs, 0)\n";
@@ -606,7 +614,7 @@ std::string DartDumper::ObjectToString(dart::Object& obj, bool simpleForm, bool 
 #endif
 	case dart::kTypeParametersCid:
 		// might be in a Type but not in Object Pool directly
-		return std::format("{} (ptr: {:#x})", obj.ToCString(), (uint64_t)obj.ptr());
+		return std::format("{} (ptr: {:#x})", obj.ToCString(), (uint64_t)(uintptr_t)obj.ptr());
 	case dart::kFieldCid: {
 		const auto& field = dart::Field::Cast(obj);
 		return std::format("{} (offset: {:#x})", field.ToCString(), field.TargetOffset());

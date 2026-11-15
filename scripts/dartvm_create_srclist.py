@@ -60,7 +60,14 @@ for path in ('vm', 'platform', 'vm/heap', 'vm/ffi', 'vm/regexp'):
 
 # extra source files
 extra_files = ( 'vm/version.cc', 'vm/dart_api_impl.cc', 'vm/native_api_impl.cc',
-        'vm/compiler/runtime_api.cc', 'vm/compiler/jit/compiler.cc', 'platform/no_tsan.cc')
+        'vm/compiler/runtime_api.cc', 'vm/compiler/jit/compiler.cc', 'platform/no_tsan.cc',
+        # ponytail: vm/compiler/assembler di luar glob (vm/platform/heap/ffi/regexp);
+        # disassembler.cc memilik vtable dart::DisassembleToStdout yg dipakai vm/debugger.cc.
+        # upgrade path: glob rekursif runtime/**.cc + filter *_test.cc bila blutter makin kurang.
+        'vm/compiler/assembler/disassembler.cc',
+        'vm/compiler/assembler/disassembler_arm64.cc',   # Disassembler::DecodeInstruction (arm64; guarded #if TARGET_ARCH_ARM64 -> empty on arm)
+        'vm/compiler/assembler/disassembler_arm.cc',     # Disassembler::DecodeInstruction (arm 32-bit)
+        'vm/compiler/api/print_filter.cc')               # PrintFilter::ShouldPrint (app_snapshot.cc)
 for name in extra_files:
     src = os.path.join(BASEDIR, name)
     if os.path.isfile(src):

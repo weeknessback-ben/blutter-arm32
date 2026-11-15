@@ -1,7 +1,7 @@
 # B(l)utter
 Flutter Mobile Application Reverse Engineering Tool by Compiling Dart AOT Runtime
 
-Currently the application supports only Android libapp.so (arm64 only).
+This fork also supports Android **32-bit armeabi-v7a** libapp.so (in addition to upstream arm64) — see [32-bit ARM support](#32-bit-arm-armeabi-v7a-support).
 Also the application is currently work only against recent Dart versions.
 
 For high priority missing features, see [TODO](#todo)
@@ -96,3 +96,62 @@ python blutter.py path\to\lib\arm64-v8a build\vs --vs-sln
 - Obfuscated app (still missing many functions)
 - Reading iOS binary
 - Input as apk or ipa
+
+
+## 32-bit ARM (armeabi-v7a) support
+
+This fork adds reverse-engineering of **32-bit ARM (armeabi-v7a)** Flutter apps, in addition to
+upstream's arm64-only support.
+
+A 32-bit Dart AOT snapshot stores canonical strings/symbols as **in-place read-only image objects**
+laid out with the target's 4-byte word size. A 64-bit host misreads them (crash while loading the VM
+snapshot), so blutter + the Dart VM must be built as a **32-bit host**. Dart's generated ARM code is
+**A32 (ARM mode, fixed 4-byte, `kInstrSize=4`), not Thumb-2**, and 32-bit uses **uncompressed pointers**.
+
+### Building for 32-bit (i386 container — recommended)
+The Dart VM build script requires a 64-bit toolchain for arm64 targets but a **32-bit** toolchain for
+the arm target. The simplest approach is a disposable native i386 container (your host stays untouched):
+
+```
+docker run -d --name blutter32 --platform linux/386 \
+  -v "$PWD":"$PWD" -w "$PWD" i386/debian:trixie sleep infinity
+docker exec blutter32 sh -c 'apt-get update && apt-get install -y --no-install-recommends \
+  build-essential cmake ninja-build pkg-config libicu-dev libcapstone-dev python3 git ca-certificates'
+```
+(capstone >= 5 and a C++20 compiler such as the gcc 14 in `i386/debian:trixie` are required.)
+
+### Usage (32-bit)
+An armeabi-v7a APK ships only `lib/armeabi-v7a/`. Extract `libapp.so` (+ `libflutter.so`) and run
+blutter **inside the 32-bit container**:
+```
+# directory containing libapp.so and libflutter.so:
+docker exec blutter32 python3 /abs/path/blutter.py /abs/path/libs/lib/armeabi-v7a out_dir
+# or point straight at libapp.so with an explicit Dart version (no libflutter needed):
+docker exec blutter32 python3 /abs/path/blutter.py /abs/path/libapp.so out_dir --dart-version 3.7.2_android_arm
+```
+The Dart VM is cross-targeted with `TARGET_ARCH_ARM` while the host is `HOST_ARCH_IA32`, so host and
+target word sizes match (4 bytes).
+
+### Decompiler coverage (32-bit)
+A32 disassembly plus IL lifting are implemented. Ported IL handlers: `EnterFrame`, `LeaveFrame`,
+`AllocateStack`, `CheckStackOverflow`, `Return`, `Call` (bl / tail-b), **GDT dispatch-table call**,
+**object-pool loads** (strings / types / fields / constants shown inline), `LoadClassId`,
+**field load/store**, register move, immediate (`movw`/`movt`/`mov`/`mvn`). Any instruction not yet
+lifted falls back to raw A32 disassembly (still fully readable). The object pool, class/library
+structure, `objs.txt`, `pp.txt`, assemblies, and the Frida template are produced as for arm64.
+
+### Notes / roadmap
+- `blutter_frida.js` is emitted with arm64 defaults in its object-dumper header
+  (`PointerCompressedEnabled=true`, `HeapAddressReg='x28'`). For a 32-bit target, set
+  `PointerCompressedEnabled=false` (and the ARM heap register) before using `getTaggedObjectValue`;
+  plain `Interceptor.attach(libapp.add(<offset>), ...)` hooks work as-is (A32 code has no Thumb bit).
+- IL handlers still to port toward full arm64 parity: Box/Unbox, ClosureCall, WriteBarrier,
+  type-test chains, async/await state machine, array-element ops with write barrier, and the prologue
+  parameter-setup (`SetupParameters`).
+
+### Implementation
+New/changed files: `blutter/src/Disassembler_arm.{h,cpp}` (capstone `CS_ARCH_ARM` / `CS_MODE_ARM`),
+`blutter/src/CodeAnalyzer_arm.cpp` (A32 IL handlers), ELF32 loading in `ElfHelper.cpp`,
+`scripts/CMakeLists.txt` (allow the 32-bit host build and the `arm` target), and small
+32-bit-portability fixes in `blutter.py`, `dartvm_fetch_build.py`, `DartApp.cpp`, `DartClass.cpp`,
+`DartFunction.cpp`, `DartDumper.cpp`. No patch to the fetched Dart SDK source is required.

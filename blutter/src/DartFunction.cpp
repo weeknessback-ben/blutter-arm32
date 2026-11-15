@@ -77,6 +77,11 @@ DartFunction::DartFunction(DartClass& cls, const dart::FunctionPtr ptr) : DartFn
 	if (morphic_addr > 0)
 		morphic_addr -= lib_base;
 	size = code.Size();
+	// Discarded code (dedup'd in AOT): CurrentCode() is the shared UnknownDartCode stub
+	// whose Size() is a sentinel (0xffffffff on 32-bit). No unique body to disassemble,
+	// so mark size 0 (AnalyzeAll skips size==0) -> avoids a multi-GB cs_disasm SIGSEGV.
+	if (dart::Code::IsUnknownDartCode(code.ptr()))
+		size = 0;
 	ep_addr = code.EntryPoint() - lib_base;
 	if (ep != ep_addr) {
 		ep_addr = ep;
@@ -121,6 +126,11 @@ DartFunction::DartFunction(DartClass& cls, const dart::Code& code)
 	if (morphic_addr > 0)
 		morphic_addr -= lib_base;
 	size = code.Size();
+	// Discarded code (dedup'd in AOT): CurrentCode() is the shared UnknownDartCode stub
+	// whose Size() is a sentinel (0xffffffff on 32-bit). No unique body to disassemble,
+	// so mark size 0 (AnalyzeAll skips size==0) -> avoids a multi-GB cs_disasm SIGSEGV.
+	if (dart::Code::IsUnknownDartCode(code.ptr()))
+		size = 0;
 	ep_addr = code.EntryPoint() - lib_base;
 	name = "__unknown_function__";
 }

@@ -7,6 +7,7 @@
 #include <unordered_set>
 
 #ifndef NO_CODE_ANALYSIS
+#if defined(TARGET_ARCH_ARM64)
 
 // auto revert ASM iterator to the current when pattern does not match or an exception occurs
 class InsnMarker
@@ -3731,4 +3732,5 @@ AsmTexts CodeAnalyzer::convertAsm(AsmInstructions& asm_insns)
 	return AsmTexts{ asm_texts, first_stack_limit_addr, max_param_stack_offset };
 }
 
+#endif // TARGET_ARCH_ARM64
 #endif // NO_CODE_ANALYSIS
