@@ -215,6 +215,10 @@ public:
 	std::unique_ptr<LoadClassIdInstr> processLoadClassIdInstr(AsmIterator& insn);
 	std::unique_ptr<ILInstr> processLoadStore(AsmIterator& insn);
 	std::unique_ptr<GdtCallInstr> processGdtCallInstr(AsmIterator& insn);
+	std::unique_ptr<BranchIfSmiInstr> processBranchIfSmiInstr(AsmIterator& insn);
+	std::unique_ptr<WriteBarrierInstr> processWriteBarrierInstr(AsmIterator& insn);
+	std::unique_ptr<AllocateObjectInstr> processTryAllocateObject(AsmIterator& insn);
+	std::unique_ptr<ILInstr> processLoadFieldTableInstr(AsmIterator& insn);
 
 	// helper: capstone arm_reg operand -> A64::Register (R0..R15 numbering)
 	static A64::Register ToA64Reg(int cs_reg) { return A64::Register{ ToDartReg((arm_reg)cs_reg) }; }
@@ -532,6 +536,222 @@ std::unique_ptr<GdtCallInstr> FunctionAnalyzer::processGdtCallInstr(AsmIterator&
 	return std::make_unique<GdtCallInstr>(insn.Wrap(start_addr), offset);
 }
 
+// BranchIfSmi: tst rObj, #kSmiTagMask ; beq #branchAddr   (Z set when value is a Smi)
+std::unique_ptr<BranchIfSmiInstr> FunctionAnalyzer::processBranchIfSmiInstr(AsmIterator& insn)
+{
+	if (insn.id() != ARM_INS_TST || insn.op_count() < 2 || insn.ops(1).type != ARM_OP_IMM ||
+		insn.ops(1).imm != dart::kSmiTagMask)
+		return nullptr;
+	const auto objReg = ToA64Reg(insn.ops(0).reg);
+	InsnMarker marker(insn);
+	const auto ins0 = insn.address();
+	++insn;
+	if (!(insn.id() == ARM_INS_B && insn.cc() == ARM_CC_EQ && insn.ops(0).type == ARM_OP_IMM))
+		return nullptr;
+	const auto branchAddr = (int64_t)insn.ops(0).imm;
+	++insn;
+	marker.Take();
+	return std::make_unique<BranchIfSmiInstr>(insn.Wrap(ins0), objReg, branchAddr);
+}
+
+// Write barrier (Assembler::StoreBarrier / StoreIntoArrayBarrier on A32). Example:
+//   [tst rVal, #1 ; beq #cont]                 ; optional BranchIfSmi (value can be Smi)
+//   ldrb ip, [rObj, #-1]                       ; TMP = object tags
+//   ldrb lr,  [rVal, #-1]                      ; scratch(lr) = value tags
+//   and  ip, lr, ip, lsr #2
+//   ldr  lr, [THR, #write_barrier_mask]
+//   tst  ip, lr
+//   blne #stub                                 ; conditional call (A32 folds the branch-over)
+std::unique_ptr<WriteBarrierInstr> FunctionAnalyzer::processWriteBarrierInstr(AsmIterator& insn)
+{
+	InsnMarker marker(insn);
+	const auto ins0 = insn.address();
+	A64::Register objReg, valReg;
+	int64_t contSmiAddr = -1;
+
+	// optional BranchIfSmi prefix
+	if (insn.id() == ARM_INS_TST && insn.op_count() >= 2 && insn.ops(1).type == ARM_OP_IMM &&
+		insn.ops(1).imm == dart::kSmiTagMask) {
+		InsnMarker pm(insn);
+		const auto vreg = ToA64Reg(insn.ops(0).reg);
+		++insn;
+		if (insn.id() == ARM_INS_B && insn.cc() == ARM_CC_EQ && insn.ops(0).type == ARM_OP_IMM) {
+			valReg = vreg;
+			contSmiAddr = (int64_t)insn.ops(0).imm;
+			++insn;
+			pm.Take();
+		}
+		// else: pm rewinds to the tst; the ldrb check below then fails -> graceful rewind
+	}
+
+	// ldrb ip(TMP), [rObj, #-1]
+	if (insn.id() != ARM_INS_LDRB || (arm_reg)insn.ops(0).reg != CSREG_DART_TMP ||
+		insn.op_count() < 2 || insn.ops(1).type != ARM_OP_MEM || insn.ops(1).mem.disp != -1 ||
+		insn.ops(1).mem.index != ARM_REG_INVALID)
+		return nullptr; // not a write barrier
+	objReg = ToA64Reg(insn.ops(1).mem.base);
+	++insn;
+
+	// ldrb scratch(lr), [rVal, #-1]
+	if (insn.id() != ARM_INS_LDRB || insn.op_count() < 2 || insn.ops(1).type != ARM_OP_MEM ||
+		insn.ops(1).mem.disp != -1)
+		return nullptr;
+	{
+		const auto vr = ToA64Reg(insn.ops(1).mem.base);
+		if (valReg.IsSet()) { INSN_ASSERT(valReg == vr); }
+		else valReg = vr;
+	}
+	++insn;
+
+	// and ip, lr, ip, lsr #2
+	INSN_ASSERT(insn.id() == ARM_INS_AND);
+	++insn;
+
+	// ldr lr, [THR, #write_barrier_mask]
+	if (insn.id() != ARM_INS_LDR || insn.op_count() < 2 || insn.ops(1).type != ARM_OP_MEM ||
+		(arm_reg)insn.ops(1).mem.base != CSREG_DART_THR ||
+		insn.ops(1).mem.disp != AOT_Thread_write_barrier_mask_offset)
+		return nullptr;
+	++insn;
+
+	// tst ip, lr
+	INSN_ASSERT(insn.id() == ARM_INS_TST);
+	++insn;
+
+	// blne #stub  (conditional call to the barrier stub)
+	bool isArray = false;
+	if (insn.id() == ARM_INS_BL && insn.cc() == ARM_CC_NE && insn.ops(0).type == ARM_OP_IMM) {
+		auto stub = app.GetFunction((uint64_t)insn.ops(0).imm);
+		if (stub && stub->IsStub())
+			isArray = (reinterpret_cast<DartStub*>(stub)->kind == DartStub::ArrayWriteBarrierStub);
+		setAsmTextDataCall(insn.address(), (uint64_t)insn.ops(0).imm);
+		++insn;
+	}
+	else {
+		return nullptr;
+	}
+
+	// the optional smi-branch target must be the barrier's fall-through
+	INSN_ASSERT(contSmiAddr == -1 || contSmiAddr == (int64_t)insn.address());
+
+	marker.Take();
+	return std::make_unique<WriteBarrierInstr>(insn.Wrap(ins0), objReg, valReg, isArray);
+}
+
+// Inline object allocation (Assembler::TryAllocateObject, A32 — two ldr instead of arm64 ldp):
+//   ldr  rInst, [THR, #top]
+//   add  rInst, rInst, #size
+//   ldr  rTmp,  [THR, #end]
+//   cmp  rTmp, rInst
+//   bls  #slow
+//   str  rInst, [THR, #top]
+//   sub  rInst, rInst, #(size-1)
+//   movw rTag, #tag_lo [ ; movt rTag, #tag_hi ]
+//   str  rTag, [rInst, #-1]
+std::unique_ptr<AllocateObjectInstr> FunctionAnalyzer::processTryAllocateObject(AsmIterator& insn)
+{
+	if (insn.id() != ARM_INS_LDR || insn.op_count() < 2 || insn.ops(1).type != ARM_OP_MEM ||
+		(arm_reg)insn.ops(1).mem.base != CSREG_DART_THR || insn.ops(1).mem.disp != AOT_Thread_top_offset)
+		return nullptr;
+	const auto inst_reg = (arm_reg)insn.ops(0).reg;
+	InsnMarker marker(insn);
+	const auto ins0 = insn.address();
+	++insn;
+
+	if (!(insn.id() == ARM_INS_ADD && (arm_reg)insn.ops(0).reg == inst_reg &&
+		(arm_reg)insn.ops(1).reg == inst_reg && insn.ops(2).type == ARM_OP_IMM))
+		return nullptr;
+	const auto inst_size = insn.ops(2).imm;
+	++insn;
+
+	INSN_ASSERT(insn.id() == ARM_INS_LDR && (arm_reg)insn.ops(1).mem.base == CSREG_DART_THR &&
+		insn.ops(1).mem.disp == AOT_Thread_end_offset);
+	const auto temp_reg = (arm_reg)insn.ops(0).reg;
+	++insn;
+
+	INSN_ASSERT(insn.id() == ARM_INS_CMP && (arm_reg)insn.ops(0).reg == temp_reg &&
+		(arm_reg)insn.ops(1).reg == inst_reg);
+	++insn;
+
+	INSN_ASSERT(insn.id() == ARM_INS_B && insn.cc() == ARM_CC_LS);
+	++insn;
+
+	INSN_ASSERT(insn.id() == ARM_INS_STR && (arm_reg)insn.ops(0).reg == inst_reg &&
+		(arm_reg)insn.ops(1).mem.base == CSREG_DART_THR && insn.ops(1).mem.disp == AOT_Thread_top_offset);
+	++insn;
+
+	INSN_ASSERT(insn.id() == ARM_INS_SUB && (arm_reg)insn.ops(0).reg == inst_reg &&
+		insn.ops(2).type == ARM_OP_IMM && insn.ops(2).imm == inst_size - 1);
+	++insn;
+
+	INSN_ASSERT(insn.IsMovz());
+	const auto tag_reg = (arm_reg)insn.ops(0).reg;
+	int64_t tag = insn.ops(1).imm;
+	++insn;
+	if (insn.id() == ARM_INS_MOVT && (arm_reg)insn.ops(0).reg == tag_reg && insn.ops(1).type == ARM_OP_IMM) {
+		tag |= insn.ops(1).imm << 16;
+		++insn;
+	}
+
+	INSN_ASSERT(insn.id() == ARM_INS_STR && (arm_reg)insn.ops(0).reg == tag_reg &&
+		(arm_reg)insn.ops(1).mem.base == inst_reg && insn.ops(1).mem.disp == -1);
+	++insn;
+
+	const uint32_t cid = (tag >> kUntaggedObjectClassIdTagPos) & ((1 << dart::UntaggedObject::kClassIdTagSize) - 1);
+	auto dartCls = app.GetClass(cid);
+	if (dartCls == nullptr)
+		return nullptr;
+
+	marker.Take();
+	return std::make_unique<AllocateObjectInstr>(insn.Wrap(ins0), ToA64Reg(inst_reg), *dartCls);
+}
+
+// Static field access via Thread::field_table_values (A32):
+//   load:  ldr rDst, [THR, #field_table] [; add rT, rDst, #hi] ; ldr rDst, [rT, #lo]
+//   store: ldr rT,   [THR, #field_table] [; add rT, rT,  #hi]  ; str rVal, [rT, #lo]
+// The displacement is Smi(field_offset); fieldOffset = disp >> kSmiTagSize (display only).
+std::unique_ptr<ILInstr> FunctionAnalyzer::processLoadFieldTableInstr(AsmIterator& insn)
+{
+	if (insn.id() != ARM_INS_LDR || insn.op_count() < 2 || insn.ops(1).type != ARM_OP_MEM ||
+		(arm_reg)insn.ops(1).mem.base != CSREG_DART_THR ||
+		insn.ops(1).mem.disp != AOT_Thread_field_table_values_offset)
+		return nullptr;
+	const auto result_reg = (arm_reg)insn.ops(0).reg;
+	auto base_reg = result_reg;
+	int64_t load_offset = 0;
+	InsnMarker marker(insn);
+	const auto ins0 = insn.address();
+	++insn;
+
+	// optional large-offset: add rT, rBase, #hi
+	if (insn.id() == ARM_INS_ADD && (arm_reg)insn.ops(1).reg == base_reg && insn.ops(2).type == ARM_OP_IMM) {
+		base_reg = (arm_reg)insn.ops(0).reg;
+		load_offset = insn.ops(2).imm;
+		++insn;
+	}
+
+	if (insn.id() != ARM_INS_STR && insn.id() != ARM_INS_LDR)
+		return nullptr;
+	if (insn.op_count() < 2 || insn.ops(1).type != ARM_OP_MEM ||
+		(arm_reg)insn.ops(1).mem.base != base_reg || insn.ops(1).mem.index != ARM_REG_INVALID)
+		return nullptr;
+	load_offset |= insn.ops(1).mem.disp;
+	const auto field_offset = (uint32_t)(load_offset >> dart::kSmiTagSize);
+
+	if (insn.id() == ARM_INS_STR) {
+		const auto valReg = ToA64Reg(insn.ops(0).reg);
+		++insn;
+		marker.Take();
+		return std::make_unique<StoreStaticFieldInstr>(insn.Wrap(ins0), valReg, field_offset);
+	}
+	// load: destination must be the field-table register
+	if ((arm_reg)insn.ops(0).reg != result_reg)
+		return nullptr;
+	++insn;
+	marker.Take();
+	return std::make_unique<LoadStaticFieldInstr>(insn.Wrap(ins0), ToA64Reg(result_reg), field_offset);
+}
+
 typedef std::unique_ptr<ILInstr>(FunctionAnalyzer::* AsmMatcherFn)(AsmIterator& insn);
 static const AsmMatcherFn matcherFns[] = {
 	(AsmMatcherFn)&FunctionAnalyzer::processEnterFrameInstr,
@@ -539,8 +759,12 @@ static const AsmMatcherFn matcherFns[] = {
 	(AsmMatcherFn)&FunctionAnalyzer::processAllocateStackInstr,
 	(AsmMatcherFn)&FunctionAnalyzer::processCheckStackOverflowInstr,
 	(AsmMatcherFn)&FunctionAnalyzer::processGdtCallInstr,
+	(AsmMatcherFn)&FunctionAnalyzer::processWriteBarrierInstr,
+	(AsmMatcherFn)&FunctionAnalyzer::processTryAllocateObject,
+	(AsmMatcherFn)&FunctionAnalyzer::processLoadFieldTableInstr,
 	(AsmMatcherFn)&FunctionAnalyzer::processObjectPoolInstr,
 	(AsmMatcherFn)&FunctionAnalyzer::processLoadClassIdInstr,
+	(AsmMatcherFn)&FunctionAnalyzer::processBranchIfSmiInstr,
 	(AsmMatcherFn)&FunctionAnalyzer::processLoadStore,
 	(AsmMatcherFn)&FunctionAnalyzer::processCallInstr,
 	(AsmMatcherFn)&FunctionAnalyzer::processLoadValueNoObjectPoolInstr,

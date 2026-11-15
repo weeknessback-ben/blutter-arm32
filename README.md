@@ -136,18 +136,21 @@ target word sizes match (4 bytes).
 A32 disassembly plus IL lifting are implemented. Ported IL handlers: `EnterFrame`, `LeaveFrame`,
 `AllocateStack`, `CheckStackOverflow`, `Return`, `Call` (bl / tail-b), **GDT dispatch-table call**,
 **object-pool loads** (strings / types / fields / constants shown inline), `LoadClassId`,
-**field load/store**, register move, immediate (`movw`/`movt`/`mov`/`mvn`). Any instruction not yet
-lifted falls back to raw A32 disassembly (still fully readable). The object pool, class/library
-structure, `objs.txt`, `pp.txt`, assemblies, and the Frida template are produced as for arm64.
+**field load/store**, **write barrier** (the conditional-`blne` A32 form, with optional branch-if-Smi
+prefix), **inline object allocation** (`TryAllocateObject`), **static-field load/store** (via
+`Thread::field_table_values`), **branch-if-Smi**, register move, immediate (`movw`/`movt`/`mov`/`mvn`).
+Any instruction not yet lifted falls back to raw A32 disassembly (still fully readable). The object
+pool, class/library structure, `objs.txt`, `pp.txt`, assemblies, and the Frida template are produced
+as for arm64.
 
 ### Notes / roadmap
 - `blutter_frida.js` is emitted with arm64 defaults in its object-dumper header
   (`PointerCompressedEnabled=true`, `HeapAddressReg='x28'`). For a 32-bit target, set
   `PointerCompressedEnabled=false` (and the ARM heap register) before using `getTaggedObjectValue`;
   plain `Interceptor.attach(libapp.add(<offset>), ...)` hooks work as-is (A32 code has no Thumb bit).
-- IL handlers still to port toward full arm64 parity: Box/Unbox, ClosureCall, WriteBarrier,
-  type-test chains, async/await state machine, array-element ops with write barrier, and the prologue
-  parameter-setup (`SetupParameters`).
+- IL handlers still to port toward full arm64 parity: Box/Unbox (`BoxInt64` / `LoadInt32FromBoxOrSmi`),
+  `ClosureCall`, type-test chains (`InstanceOf` / `LoadTaggedClassIdMayBeSmi`), async/await state
+  machine, register-indexed array-element ops, and the prologue parameter-setup (`SetupParameters`).
 
 ### Implementation
 New/changed files: `blutter/src/Disassembler_arm.{h,cpp}` (capstone `CS_ARCH_ARM` / `CS_MODE_ARM`),

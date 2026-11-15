@@ -210,6 +210,12 @@ def build_and_run(input: BlutterInput):
         subprocess.run([input.blutter_file, '-i', input.libapp_path, '-o', input.outdir], check=True)
 
 def main_no_flutter(libapp_path: str, dart_version: str, outdir: str, rebuild_blutter: bool, create_vs_sln: bool, no_analysis: bool):
+    # convenience: accept a directory (e.g. lib/armeabi-v7a) and locate libapp.so inside it,
+    # so the --dart-version form works with either a file or a directory argument.
+    if os.path.isdir(libapp_path):
+        cand = os.path.join(libapp_path, 'libapp.so')
+        assert os.path.isfile(cand), f"'{libapp_path}' is a directory but contains no libapp.so"
+        libapp_path = cand
     version, os_name, arch = dart_version.split('_')
     # 32-bit ARM snapshots use uncompressed pointers.
     has_compressed_ptrs = False if arch == 'arm' else None
