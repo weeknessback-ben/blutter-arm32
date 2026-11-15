@@ -220,6 +220,7 @@ public:
 	std::unique_ptr<AllocateObjectInstr> processTryAllocateObject(AsmIterator& insn);
 	std::unique_ptr<ILInstr> processLoadFieldTableInstr(AsmIterator& insn);
 	std::unique_ptr<BoxInt64Instr> processBoxInt64Instr(AsmIterator& insn);
+	std::unique_ptr<BoxInt64Instr> processBoxInteger32Instr(AsmIterator& insn);
 	std::unique_ptr<LoadInt32Instr> processLoadInt32FromBoxOrSmiInstr(AsmIterator& insn);
 
 	// helper: capstone arm_reg operand -> A64::Register (R0..R15 numbering)
@@ -857,6 +858,129 @@ std::unique_ptr<BoxInt64Instr> FunctionAnalyzer::processBoxInt64Instr(AsmIterato
 	return std::make_unique<BoxInt64Instr>(insn.Wrap(ins0), ToA64Reg(out_reg), ToA64Reg(lo_reg));
 }
 
+// BoxInteger32 (BoxInteger32Instr::EmitNativeCode on A32 — a single-register int32/uint32 source,
+// NOT found in bina but implemented from il_arm.cc for general 32-bit apps):
+//   lsl  out, value, #1                       ; SmiTag(out, value)
+//   int32:  cmp value, out, asr #1    | uint32: tst value, #0xC0000000
+//   beq  #done
+//   [push {fp,lr} ; add fp,sp,#0]             ; frameless EnterDartFrame wrapper
+//   bl   #AllocateMintStub
+//   [sub sp,fp,#0 ; pop {fp,lr}]              ; LeaveDartFrame
+//   int32:  asr temp, value, #31     | uint32: eor temp, temp, temp   ; high word
+//   str  value, [out, #7]                     ; Mint.value (low word = the source)
+//   str  temp,  [out, #0xb]                   ; Mint.value + 4 (high word)
+// done:
+// Differs from BoxInt64 by the single overflow check (no cmpeq) and the post-allocation high-word
+// computation; so it must be tried AFTER processBoxInt64Instr in the matcher.
+std::unique_ptr<BoxInt64Instr> FunctionAnalyzer::processBoxInteger32Instr(AsmIterator& insn)
+{
+	if (insn.id() != ARM_INS_LSL || insn.op_count() < 2 || insn.ops(1).type != ARM_OP_REG ||
+		insn.ops(1).shift.type != ARM_SFT_LSL || insn.ops(1).shift.value != dart::kSmiTagSize)
+		return nullptr;
+	const auto out_reg = (arm_reg)insn.ops(0).reg;
+	const auto value_reg = (arm_reg)insn.ops(1).reg;
+	InsnMarker marker(insn);
+	const auto ins0 = insn.address();
+	++insn;
+
+	// overflow check: int32 uses cmp value,out,asr#1 ; uint32 uses tst value,#0xC0000000
+	bool isInt32;
+	if (insn.id() == ARM_INS_CMP && insn.op_count() >= 2 && (arm_reg)insn.ops(0).reg == value_reg &&
+		(arm_reg)insn.ops(1).reg == out_reg && insn.ops(1).shift.type == ARM_SFT_ASR &&
+		insn.ops(1).shift.value == dart::kSmiTagSize) {
+		isInt32 = true;
+	}
+	else if (insn.id() == ARM_INS_TST && insn.op_count() >= 2 && (arm_reg)insn.ops(0).reg == value_reg &&
+		insn.ops(1).type == ARM_OP_IMM && (uint32_t)insn.ops(1).imm == 0xC0000000u) {
+		isInt32 = false;
+	}
+	else {
+		return nullptr;
+	}
+	++insn;
+
+	// beq #done
+	if (!(insn.id() == ARM_INS_B && insn.cc() == ARM_CC_EQ && insn.ops(0).type == ARM_OP_IMM))
+		return nullptr;
+	const auto doneAddr = (int64_t)insn.ops(0).imm;
+	++insn;
+
+	// optional frameless EnterDartFrame: push {fp, lr} ; add fp, sp, #0
+	bool doEnterFrame = false;
+	if (!fnInfo->useFramePointer && insn.id() == ARM_INS_PUSH) {
+		bool hasFp = false, hasLr = false;
+		for (int i = 0; i < insn.op_count(); i++) {
+			const auto r = (arm_reg)insn.ops(i).reg;
+			if (r == CSREG_DART_FP) hasFp = true; else if (r == ARM_REG_LR) hasLr = true;
+		}
+		if (hasFp && hasLr) {
+			InsnMarker fm(insn);
+			++insn;
+			const bool addForm = insn.id() == ARM_INS_ADD && (arm_reg)insn.ops(0).reg == CSREG_DART_FP &&
+				(arm_reg)insn.ops(1).reg == CSREG_DART_SP && insn.ops(2).type == ARM_OP_IMM && insn.ops(2).imm == 0;
+			const bool movForm = insn.id() == ARM_INS_MOV && (arm_reg)insn.ops(0).reg == CSREG_DART_FP &&
+				(arm_reg)insn.ops(1).reg == CSREG_DART_SP;
+			if (addForm || movForm) { ++insn; fm.Take(); doEnterFrame = true; }
+		}
+	}
+
+	// bl #AllocateMintStub
+	if (insn.id() == ARM_INS_BL && insn.ops(0).type == ARM_OP_IMM) {
+		setAsmTextDataCall(insn.address(), (uint64_t)insn.ops(0).imm);
+		++insn;
+	}
+	else {
+		return nullptr;
+	}
+
+	if (doEnterFrame) {
+		const bool subForm = insn.id() == ARM_INS_SUB && (arm_reg)insn.ops(0).reg == CSREG_DART_SP &&
+			(arm_reg)insn.ops(1).reg == CSREG_DART_FP && insn.ops(2).type == ARM_OP_IMM && insn.ops(2).imm == 0;
+		const bool movForm = insn.id() == ARM_INS_MOV && (arm_reg)insn.ops(0).reg == CSREG_DART_SP &&
+			(arm_reg)insn.ops(1).reg == CSREG_DART_FP;
+		if (!subForm && !movForm)
+			return nullptr;
+		++insn;
+		if (insn.id() != ARM_INS_POP)
+			return nullptr;
+		++insn;
+	}
+
+	// high word: int32 -> asr temp, value, #31 ; uint32 -> eor temp, temp, temp
+	arm_reg temp_reg;
+	if (isInt32) {
+		if (!(insn.id() == ARM_INS_ASR && insn.op_count() >= 2 && (arm_reg)insn.ops(1).reg == value_reg &&
+			insn.ops(1).shift.type == ARM_SFT_ASR && insn.ops(1).shift.value == 31))
+			return nullptr;
+		temp_reg = (arm_reg)insn.ops(0).reg;
+	}
+	else {
+		if (!(insn.id() == ARM_INS_EOR && insn.op_count() >= 3 &&
+			(arm_reg)insn.ops(0).reg == (arm_reg)insn.ops(1).reg &&
+			(arm_reg)insn.ops(1).reg == (arm_reg)insn.ops(2).reg))
+			return nullptr;
+		temp_reg = (arm_reg)insn.ops(0).reg;
+	}
+	++insn;
+
+	const auto loOff = (int)(dart::Mint::value_offset() - dart::kHeapObjectTag);
+	// str value, [out, #loOff]
+	INSN_ASSERT(insn.id() == ARM_INS_STR && (arm_reg)insn.ops(0).reg == value_reg &&
+		insn.ops(1).type == ARM_OP_MEM && (arm_reg)insn.ops(1).mem.base == out_reg &&
+		insn.ops(1).mem.disp == loOff);
+	++insn;
+
+	// str temp, [out, #loOff+4]
+	INSN_ASSERT(insn.id() == ARM_INS_STR && (arm_reg)insn.ops(0).reg == temp_reg &&
+		insn.ops(1).type == ARM_OP_MEM && (arm_reg)insn.ops(1).mem.base == out_reg &&
+		insn.ops(1).mem.disp == loOff + 4);
+	++insn;
+
+	INSN_ASSERT((int64_t)insn.address() == doneAddr);
+	marker.Take();
+	return std::make_unique<BoxInt64Instr>(insn.Wrap(ins0), ToA64Reg(out_reg), ToA64Reg(value_reg));
+}
+
 // Unbox integer from a box-or-Smi (UnboxInteger32Instr / UnboxInt64 on A32). Shapes:
 //   64-bit:  asr  hi,  v, #31          ; sign-extend high word (Smi path)
 //            asrs lo,  v, #1           ; SmiUntag, set carry = tag bit
@@ -925,6 +1049,7 @@ static const AsmMatcherFn matcherFns[] = {
 	(AsmMatcherFn)&FunctionAnalyzer::processCheckStackOverflowInstr,
 	(AsmMatcherFn)&FunctionAnalyzer::processGdtCallInstr,
 	(AsmMatcherFn)&FunctionAnalyzer::processBoxInt64Instr,
+	(AsmMatcherFn)&FunctionAnalyzer::processBoxInteger32Instr,
 	(AsmMatcherFn)&FunctionAnalyzer::processLoadInt32FromBoxOrSmiInstr,
 	(AsmMatcherFn)&FunctionAnalyzer::processWriteBarrierInstr,
 	(AsmMatcherFn)&FunctionAnalyzer::processTryAllocateObject,

@@ -139,8 +139,10 @@ A32 disassembly plus IL lifting are implemented. Ported IL handlers: `EnterFrame
 **field load/store**, **write barrier** (the conditional-`blne` A32 form, with optional branch-if-Smi
 prefix), **inline object allocation** (`TryAllocateObject`), **static-field load/store** (via
 `Thread::field_table_values`), **branch-if-Smi**, **`BoxInt64`** (the lo/hi register-pair tag +
-Mint-allocation form, including the frameless `EnterDartFrame`-wrapped slow path) and **integer unbox
-from box-or-Smi** (`asr`/`asrs`/`blo`/Mint load), register move, immediate (`movw`/`movt`/`mov`/`mvn`).
+Mint-allocation form, including the frameless `EnterDartFrame`-wrapped slow path), **`BoxInteger32`**
+(the single-register int32/uint32 box — SDK-derived, absent from the bina sample so unexercised there)
+and **integer unbox from box-or-Smi** (`asr`/`asrs`/`blo`/Mint load), register move,
+immediate (`movw`/`movt`/`mov`/`mvn`).
 Any instruction not yet lifted falls back to raw A32 disassembly (still fully readable). The object
 pool, class/library structure, `objs.txt`, `pp.txt`, assemblies, and the Frida template are produced
 as for arm64.
@@ -150,8 +152,7 @@ as for arm64.
   (`PointerCompressedEnabled=true`, `HeapAddressReg='x28'`). For a 32-bit target, set
   `PointerCompressedEnabled=false` (and the ARM heap register) before using `getTaggedObjectValue`;
   plain `Interceptor.attach(libapp.add(<offset>), ...)` hooks work as-is (A32 code has no Thumb bit).
-- IL handlers still to port toward full arm64 parity: `BoxInteger32` (the 32-bit-int box variant,
-  distinct from the ported `BoxInt64`), `ClosureCall`, type-test chains (`InstanceOf` /
+- IL handlers still to port toward full arm64 parity: `ClosureCall`, type-test chains (`InstanceOf` /
   `LoadTaggedClassIdMayBeSmi`), async/await state machine, register-indexed array-element ops, and the
   prologue parameter-setup (`SetupParameters`).
 
