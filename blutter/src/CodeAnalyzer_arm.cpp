@@ -219,6 +219,8 @@ public:
 	std::unique_ptr<WriteBarrierInstr> processWriteBarrierInstr(AsmIterator& insn);
 	std::unique_ptr<AllocateObjectInstr> processTryAllocateObject(AsmIterator& insn);
 	std::unique_ptr<ILInstr> processLoadFieldTableInstr(AsmIterator& insn);
+	std::unique_ptr<BoxInt64Instr> processBoxInt64Instr(AsmIterator& insn);
+	std::unique_ptr<LoadInt32Instr> processLoadInt32FromBoxOrSmiInstr(AsmIterator& insn);
 
 	// helper: capstone arm_reg operand -> A64::Register (R0..R15 numbering)
 	static A64::Register ToA64Reg(int cs_reg) { return A64::Register{ ToDartReg((arm_reg)cs_reg) }; }
@@ -752,6 +754,169 @@ std::unique_ptr<ILInstr> FunctionAnalyzer::processLoadFieldTableInstr(AsmIterato
 	return std::make_unique<LoadStaticFieldInstr>(insn.Wrap(ins0), ToA64Reg(result_reg), field_offset);
 }
 
+// BoxInt64 (BoxInt64Instr::EmitNativeCode on A32, value is a lo/hi register pair):
+//   lsl   out, lo, #1                 ; SmiTag(out, value_lo)
+//   cmp   lo,  out, asr #1            ; does it round-trip through a Smi?
+//   cmpeq hi,  out, asr #31           ; and the high word is pure sign-extension?
+//   beq   #done                      ; yes -> out already holds the Smi
+//   bl    #AllocateMintStub           ; no -> allocate a Mint (shared slow-path call)
+//   str   lo, [out, #7]               ; Mint.value (low word)
+//   str   hi, [out, #0xb]             ; Mint.value + 4 (high word)
+// done:
+std::unique_ptr<BoxInt64Instr> FunctionAnalyzer::processBoxInt64Instr(AsmIterator& insn)
+{
+	// capstone models `lsl out, lo, #n` as MOV-with-shift: op_count==2, the shift in ops(1).shift
+	if (insn.id() != ARM_INS_LSL || insn.op_count() < 2 || insn.ops(1).type != ARM_OP_REG ||
+		insn.ops(1).shift.type != ARM_SFT_LSL || insn.ops(1).shift.value != dart::kSmiTagSize)
+		return nullptr;
+	const auto out_reg = (arm_reg)insn.ops(0).reg;
+	const auto lo_reg = (arm_reg)insn.ops(1).reg;
+	InsnMarker marker(insn);
+	const auto ins0 = insn.address();
+	++insn;
+
+	// cmp lo, out, asr #1
+	if (!(insn.id() == ARM_INS_CMP && insn.op_count() >= 2 && (arm_reg)insn.ops(0).reg == lo_reg &&
+		(arm_reg)insn.ops(1).reg == out_reg && insn.ops(1).shift.type == ARM_SFT_ASR &&
+		insn.ops(1).shift.value == dart::kSmiTagSize))
+		return nullptr;
+	++insn;
+
+	// cmpeq hi, out, asr #31
+	if (!(insn.id() == ARM_INS_CMP && insn.cc() == ARM_CC_EQ && insn.op_count() >= 2 &&
+		(arm_reg)insn.ops(1).reg == out_reg && insn.ops(1).shift.type == ARM_SFT_ASR &&
+		insn.ops(1).shift.value == 31))
+		return nullptr;
+	const auto hi_reg = (arm_reg)insn.ops(0).reg;
+	++insn;
+
+	// beq #done
+	INSN_ASSERT(insn.id() == ARM_INS_B && insn.cc() == ARM_CC_EQ && insn.ops(0).type == ARM_OP_IMM);
+	const auto doneAddr = (int64_t)insn.ops(0).imm;
+	++insn;
+
+	// Dart 3.5+: a frameless function sets up a frame just for the shared-slow-path call
+	//   push {fp, lr} ; add fp, sp, #0
+	bool doEnterFrame = false;
+	if (!fnInfo->useFramePointer && insn.id() == ARM_INS_PUSH) {
+		bool hasFp = false, hasLr = false;
+		for (int i = 0; i < insn.op_count(); i++) {
+			const auto r = (arm_reg)insn.ops(i).reg;
+			if (r == CSREG_DART_FP) hasFp = true; else if (r == ARM_REG_LR) hasLr = true;
+		}
+		if (hasFp && hasLr) {
+			InsnMarker fm(insn);
+			++insn;
+			const bool addForm = insn.id() == ARM_INS_ADD && (arm_reg)insn.ops(0).reg == CSREG_DART_FP &&
+				(arm_reg)insn.ops(1).reg == CSREG_DART_SP && insn.ops(2).type == ARM_OP_IMM && insn.ops(2).imm == 0;
+			const bool movForm = insn.id() == ARM_INS_MOV && (arm_reg)insn.ops(0).reg == CSREG_DART_FP &&
+				(arm_reg)insn.ops(1).reg == CSREG_DART_SP;
+			if (addForm || movForm) { ++insn; fm.Take(); doEnterFrame = true; }
+		}
+	}
+
+	// allocate Mint via shared slow-path stub call. Other allocation variants
+	// (inline TryAllocate / pool-loaded CODE + blx) fall back gracefully.
+	if (insn.id() == ARM_INS_BL && insn.ops(0).type == ARM_OP_IMM) {
+		setAsmTextDataCall(insn.address(), (uint64_t)insn.ops(0).imm);
+		++insn;
+	}
+	else {
+		return nullptr;
+	}
+
+	if (doEnterFrame) {
+		// LeaveDartFrame: sub sp, fp, #0 (or mov sp, fp) ; pop {fp, lr}
+		const bool subForm = insn.id() == ARM_INS_SUB && (arm_reg)insn.ops(0).reg == CSREG_DART_SP &&
+			(arm_reg)insn.ops(1).reg == CSREG_DART_FP && insn.ops(2).type == ARM_OP_IMM && insn.ops(2).imm == 0;
+		const bool movForm = insn.id() == ARM_INS_MOV && (arm_reg)insn.ops(0).reg == CSREG_DART_SP &&
+			(arm_reg)insn.ops(1).reg == CSREG_DART_FP;
+		if (!subForm && !movForm)
+			return nullptr;
+		++insn;
+		if (insn.id() != ARM_INS_POP)
+			return nullptr;
+		++insn;
+	}
+
+	const auto loOff = (int)(dart::Mint::value_offset() - dart::kHeapObjectTag);
+	// str lo, [out, #loOff]
+	INSN_ASSERT(insn.id() == ARM_INS_STR && (arm_reg)insn.ops(0).reg == lo_reg &&
+		insn.ops(1).type == ARM_OP_MEM && (arm_reg)insn.ops(1).mem.base == out_reg &&
+		insn.ops(1).mem.disp == loOff);
+	++insn;
+
+	// str hi, [out, #loOff+4]
+	INSN_ASSERT(insn.id() == ARM_INS_STR && (arm_reg)insn.ops(0).reg == hi_reg &&
+		insn.ops(1).type == ARM_OP_MEM && (arm_reg)insn.ops(1).mem.base == out_reg &&
+		insn.ops(1).mem.disp == loOff + 4);
+	++insn;
+
+	INSN_ASSERT((int64_t)insn.address() == doneAddr);
+	marker.Take();
+	return std::make_unique<BoxInt64Instr>(insn.Wrap(ins0), ToA64Reg(out_reg), ToA64Reg(lo_reg));
+}
+
+// Unbox integer from a box-or-Smi (UnboxInteger32Instr / UnboxInt64 on A32). Shapes:
+//   64-bit:  asr  hi,  v, #31          ; sign-extend high word (Smi path)
+//            asrs lo,  v, #1           ; SmiUntag, set carry = tag bit
+//            blo  #done                ; carry clear => it was a Smi
+//            ldr  lo, [v, #7]          ; else load Mint.value (low)
+//            ldr  hi, [v, #0xb]        ; and Mint.value + 4 (high)
+//   done:
+//   32-bit:  asrs out, v, #1 ; blo #done ; ldr out, [v, #7] ; done:
+std::unique_ptr<LoadInt32Instr> FunctionAnalyzer::processLoadInt32FromBoxOrSmiInstr(AsmIterator& insn)
+{
+	InsnMarker marker(insn);
+	const auto ins0 = insn.address();
+
+	// optional (64-bit form) sign-extension of the high word: asr hi, v, #31
+	// (capstone: op_count==2, the shift amount lives in ops(1).shift)
+	arm_reg hi_reg = ARM_REG_INVALID, hi_val = ARM_REG_INVALID;
+	if (insn.id() == ARM_INS_ASR && insn.op_count() >= 2 && insn.ops(1).type == ARM_OP_REG &&
+		insn.ops(1).shift.type == ARM_SFT_ASR && insn.ops(1).shift.value == 31) {
+		hi_reg = (arm_reg)insn.ops(0).reg;
+		hi_val = (arm_reg)insn.ops(1).reg;
+		++insn;
+	}
+
+	// asrs out, v, #kSmiTagSize   (SmiUntag; the 'blo' below keys off the carry)
+	if (insn.id() != ARM_INS_ASR || insn.op_count() < 2 || insn.ops(1).type != ARM_OP_REG ||
+		insn.ops(1).shift.type != ARM_SFT_ASR || insn.ops(1).shift.value != dart::kSmiTagSize)
+		return nullptr;
+	const auto out_reg = (arm_reg)insn.ops(0).reg;
+	const auto val_reg = (arm_reg)insn.ops(1).reg;
+	if (hi_reg != ARM_REG_INVALID && hi_val != val_reg)
+		return nullptr;
+	++insn;
+
+	// blo #done  (branch when the value is a Smi)
+	if (!(insn.id() == ARM_INS_B && insn.cc() == ARM_CC_LO && insn.ops(0).type == ARM_OP_IMM))
+		return nullptr;
+	const auto doneAddr = (int64_t)insn.ops(0).imm;
+	++insn;
+
+	// ldr out, [v, #loOff]  -- confirms this is an unbox (not a plain shift)
+	const auto loOff = (int)(dart::Mint::value_offset() - dart::kHeapObjectTag);
+	if (!(insn.id() == ARM_INS_LDR && (arm_reg)insn.ops(0).reg == out_reg &&
+		insn.ops(1).type == ARM_OP_MEM && (arm_reg)insn.ops(1).mem.base == val_reg &&
+		insn.ops(1).mem.disp == loOff))
+		return nullptr;
+	++insn;
+
+	// 64-bit form also loads the high word
+	if (hi_reg != ARM_REG_INVALID) {
+		INSN_ASSERT(insn.id() == ARM_INS_LDR && (arm_reg)insn.ops(0).reg == hi_reg &&
+			insn.ops(1).type == ARM_OP_MEM && (arm_reg)insn.ops(1).mem.base == val_reg &&
+			insn.ops(1).mem.disp == loOff + 4);
+		++insn;
+	}
+
+	INSN_ASSERT((int64_t)insn.address() == doneAddr);
+	marker.Take();
+	return std::make_unique<LoadInt32Instr>(insn.Wrap(ins0), ToA64Reg(out_reg), ToA64Reg(val_reg));
+}
+
 typedef std::unique_ptr<ILInstr>(FunctionAnalyzer::* AsmMatcherFn)(AsmIterator& insn);
 static const AsmMatcherFn matcherFns[] = {
 	(AsmMatcherFn)&FunctionAnalyzer::processEnterFrameInstr,
@@ -759,6 +924,8 @@ static const AsmMatcherFn matcherFns[] = {
 	(AsmMatcherFn)&FunctionAnalyzer::processAllocateStackInstr,
 	(AsmMatcherFn)&FunctionAnalyzer::processCheckStackOverflowInstr,
 	(AsmMatcherFn)&FunctionAnalyzer::processGdtCallInstr,
+	(AsmMatcherFn)&FunctionAnalyzer::processBoxInt64Instr,
+	(AsmMatcherFn)&FunctionAnalyzer::processLoadInt32FromBoxOrSmiInstr,
 	(AsmMatcherFn)&FunctionAnalyzer::processWriteBarrierInstr,
 	(AsmMatcherFn)&FunctionAnalyzer::processTryAllocateObject,
 	(AsmMatcherFn)&FunctionAnalyzer::processLoadFieldTableInstr,
